@@ -1,0 +1,57 @@
+/**
+ * Rasterizes an SVG string to a PNG Blob, client-side, with no backend
+ * and no native dependency (deliberately not `sharp` — that's a
+ * server-only native module and this app has no server). Not unit-
+ * tested directly: jsdom doesn't implement real image decoding or
+ * canvas rendering without an additional native dependency
+ * (`node-canvas`), which this project has specifically avoided given
+ * native-module pain on Windows elsewhere in its history. Manual
+ * verification is the appropriate boundary here, same as Monaco.
+ */
+export async function svgStringToPngBlob(svgString: string, width: number, height: number): Promise<Blob> {
+  const svgBlob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(svgBlob);
+
+  try {
+    const image = await loadImage(url);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Failed to get a 2D canvas context for PNG export");
+    }
+
+    // White background — SVG has no inherent background, and a
+    // transparent PNG would look broken pasted into most contexts.
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(image, 0, 0, width, height);
+
+    return await canvasToBlob(canvas);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function loadImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Failed to load the SVG as an image for PNG export"));
+    image.src = url;
+  });
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        resolve(blob);
+      } else {
+        reject(new Error("Failed to rasterize the canvas to PNG"));
+      }
+    }, "image/png");
+  });
+}

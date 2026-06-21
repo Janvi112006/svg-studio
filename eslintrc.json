@@ -1,0 +1,357 @@
+/**
+ * The scene graph is a normalized, flat map of id -> node plus a single
+ * root id — NOT a deeply nested object tree. This is a deliberate
+ * architectural choice (see svg-studio-phase1-architecture.md section 9):
+ * updating one node never requires re-serializing the whole tree, and
+ * structural sharing stays cheap when wrapped in Immer (editor-store).
+ *
+ * Every function in this module is pure: given the same inputs, it
+ * returns the same output, and never mutates its arguments. This is
+ * what makes the engine testable without React/Next.js/a DOM, and what
+ * lets the visual editor, code editor, and AI generation pipeline all
+ * operate on identical data without risk of divergence.
+ *
+ * NOTE on `rootId` vs. the Phase 1/2 placeholder: the original
+ * editor-store placeholder used `rootIds: string[]` (multiple roots).
+ * A real SVG document has exactly one root `<svg>` element, so the real
+ * model uses a single `rootId: string` instead. This is the one
+ * deliberate deviation from the placeholder shape.
+ */
+
+export interface SceneNode {
+  id: string;
+  /** SVG tag name, e.g. "rect", "g", "svg". Validated against ALLOWED_TAGS by the sanitizer, not here. */
+  type: string;
+  attributes: Record<string, string>;
+  childrenIds: string[];
+  parentId: string | null;
+  /** Only set for text-bearing leaf elements (text/tspan/title/desc). See parser.ts for scope limits. */
+  textContent?: string;
+}
+
+export interface SceneGraph {
+  nodes: Record<string, SceneNode>;
+  rootId: string;
+}
+
+export class SceneGraphError extends Error {}
+
+let idCounter = 0;
+
+/** Unique within a document; not cryptographically random — uniqueness, not unpredictability, is the requirement here. */
+export function generateNodeId(): string {
+  idCounter += 1;
+  return `n_${idCounter}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function createEmptySceneGraph(
+  rootAttributes: Record<string, string> = {
+    width: "800",
+    height: "600",
+    viewBox: "0 0 800 600",
+    xmlns: "http://www.w3.org/2000/svg",
+  },
+): SceneGraph {
+  const rootId = generateNodeId();
+  return {
+    rootId,
+    nodes: {
+      [rootId]: {
+        id: rootId,
+        type: "svg",
+        attributes: rootAttributes,
+        childrenIds: [],
+        parentId: null,
+      },
+    },
+  };
+}
+
+export function createNode(
+  type: string,
+  attributes: Record<string, string> = {},
+  textContent?: string,
+): SceneNode {
+  return {
+    id: generateNodeId(),
+    type,
+    attributes,
+    childrenIds: [],
+    parentId: null,
+    ...(textContent !== undefined ? { textContent } : {}),
+  };
+}
+
+export function findNodeById(graph: SceneGraph, nodeId: string): SceneNode | undefined {
+  return graph.nodes[nodeId];
+}
+
+/**
+ * Like findNodeById, but throws instead of returning undefined. Use this
+ * whenever the caller already knows (by construction) that the node must
+ * exist — it both satisfies `noUncheckedIndexedAccess` cleanly at the call
+ * site and turns "this should never happen" into a clear error instead of
+ * a silent `undefined` propagating further.
+ */
+export function requireNode(graph: SceneGraph, nodeId: string): SceneNode {
+  const node = graph.nodes[nodeId];
+  if (!node) {
+    throw new SceneGraphError(`requireNode: node "${nodeId}" does not exist`);
+  }
+  return node;
+}
+
+/** Depth-first, parent-before-children. Read-only — does not mutate the graph. */
+export function traverse(
+  graph: SceneGraph,
+  startId: string,
+  visitor: (node: SceneNode) => void,
+): void {
+  const node = graph.nodes[startId];
+  if (!node) return;
+  visitor(node);
+  for (const childId of node.childrenIds) {
+    traverse(graph, childId, visitor);
+  }
+}
+
+/** All descendant ids of nodeId, not including nodeId itself. */
+export function getDescendantIds(graph: SceneGraph, nodeId: string): string[] {
+  const ids: string[] = [];
+  const node = graph.nodes[nodeId];
+  if (!node) return ids;
+  for (const childId of node.childrenIds) {
+    ids.push(childId);
+    ids.push(...getDescendantIds(graph, childId));
+  }
+  return ids;
+}
+
+/**
+ * Like insertNode, but for inserting an entire subtree of pre-built
+ * nodes at once (e.g. the output of cloneSubtree) — insertNode only
+ * accepts a single node and can't account for already-existing
+ * descendant nodes that need to be merged into the graph alongside it.
+ * Added specifically for Duplicate/Paste, which both need to insert a
+ * cloned node *and* all of its descendants in one atomic step.
+ */
+export function insertSubtree(
+  graph: SceneGraph,
+  nodes: Record<string, SceneNode>,
+  rootNodeId: string,
+  parentId: string,
+  index?: number,
+): SceneGraph {
+  const parent = graph.nodes[parentId];
+  if (!parent) {
+    throw new SceneGraphError(`insertSubtree: parent "${parentId}" does not exist`);
+  }
+  const rootNode = nodes[rootNodeId];
+  if (!rootNode) {
+    throw new SceneGraphError(`insertSubtree: root "${rootNodeId}" does not exist in the provided nodes map`);
+  }
+
+  const updatedRootNode: SceneNode = { ...rootNode, parentId };
+  const childrenIds = [...parent.childrenIds];
+  const insertAt = index === undefined ? childrenIds.length : Math.max(0, Math.min(index, childrenIds.length));
+  childrenIds.splice(insertAt, 0, updatedRootNode.id);
+
+  return {
+    rootId: graph.rootId,
+    nodes: {
+      ...graph.nodes,
+      ...nodes,
+      [parentId]: { ...parent, childrenIds },
+      [updatedRootNode.id]: updatedRootNode,
+    },
+  };
+}
+
+/**
+ * Inserts `node` as a child of `parentId` at `index` (defaults to end).
+ * Returns a new graph; does not mutate `graph` or `node`.
+ */
+export function insertNode(
+  graph: SceneGraph,
+  node: SceneNode,
+  parentId: string,
+  index?: number,
+): SceneGraph {
+  const parent = graph.nodes[parentId];
+  if (!parent) {
+    throw new SceneGraphError(`insertNode: parent "${parentId}" does not exist`);
+  }
+
+  const insertedNode: SceneNode = { ...node, parentId };
+  const childrenIds = [...parent.childrenIds];
+  const insertAt = index === undefined ? childrenIds.length : Math.max(0, Math.min(index, childrenIds.length));
+  childrenIds.splice(insertAt, 0, insertedNode.id);
+
+  return {
+    rootId: graph.rootId,
+    nodes: {
+      ...graph.nodes,
+      [parentId]: { ...parent, childrenIds },
+      [insertedNode.id]: insertedNode,
+    },
+  };
+}
+
+/**
+ * Removes `nodeId` and all of its descendants. Throws if asked to remove
+ * the document root — a scene graph without a root `<svg>` isn't a
+ * valid state, so callers must replace the whole graph instead.
+ */
+export function removeNode(graph: SceneGraph, nodeId: string): SceneGraph {
+  if (nodeId === graph.rootId) {
+    throw new SceneGraphError("removeNode: cannot remove the root <svg> node");
+  }
+  const node = requireNode(graph, nodeId);
+
+  const idsToRemove = new Set([nodeId, ...getDescendantIds(graph, nodeId)]);
+  const nodes: Record<string, SceneNode> = {};
+  for (const [id, n] of Object.entries(graph.nodes)) {
+    if (idsToRemove.has(id)) continue;
+    nodes[id] = n;
+  }
+
+  const parentId = node.parentId;
+  if (parentId) {
+    const parent = nodes[parentId];
+    if (parent) {
+      nodes[parentId] = {
+        ...parent,
+        childrenIds: parent.childrenIds.filter((id) => id !== nodeId),
+      };
+    }
+  }
+
+  return { rootId: graph.rootId, nodes };
+}
+
+/** Shallow-merges `attributes` onto the existing node attributes (does not remove unspecified keys). */
+export function updateNodeAttributes(
+  graph: SceneGraph,
+  nodeId: string,
+  attributes: Record<string, string>,
+): SceneGraph {
+  const node = graph.nodes[nodeId];
+  if (!node) {
+    throw new SceneGraphError(`updateNodeAttributes: node "${nodeId}" does not exist`);
+  }
+
+  return {
+    rootId: graph.rootId,
+    nodes: {
+      ...graph.nodes,
+      [nodeId]: { ...node, attributes: { ...node.attributes, ...attributes } },
+    },
+  };
+}
+
+/**
+ * Moves `nodeId` to be a child of `newParentId` at `index`. Throws if
+ * the move would create a cycle (moving a node into its own subtree) —
+ * this is the one correctness invariant that's easy to violate silently
+ * and hard to debug visually once it happens.
+ */
+export function reparentNode(
+  graph: SceneGraph,
+  nodeId: string,
+  newParentId: string,
+  index?: number,
+): SceneGraph {
+  if (nodeId === graph.rootId) {
+    throw new SceneGraphError("reparentNode: cannot reparent the root <svg> node");
+  }
+  const node = requireNode(graph, nodeId);
+  const newParent = requireNode(graph, newParentId);
+
+  if (newParentId === nodeId || getDescendantIds(graph, nodeId).includes(newParentId)) {
+    throw new SceneGraphError("reparentNode: cannot move a node into its own descendant");
+  }
+
+  const oldParentId = node.parentId;
+  const nodes = { ...graph.nodes };
+
+  if (oldParentId) {
+    const oldParent = nodes[oldParentId];
+    if (oldParent) {
+      nodes[oldParentId] = {
+        ...oldParent,
+        childrenIds: oldParent.childrenIds.filter((id) => id !== nodeId),
+      };
+    }
+  }
+
+  // Use whichever copy of newParent currently exists in `nodes` (it may
+  // already have been touched above, e.g. if reparenting under a sibling
+  // of the old parent) — captured once into a single narrowed local
+  // rather than re-indexed, which is what tripped up the previous version.
+  const currentNewParent = nodes[newParentId] ?? newParent;
+  const newParentChildrenIds = [...currentNewParent.childrenIds];
+  const insertAt =
+    index === undefined ? newParentChildrenIds.length : Math.max(0, Math.min(index, newParentChildrenIds.length));
+  newParentChildrenIds.splice(insertAt, 0, nodeId);
+
+  nodes[newParentId] = { ...currentNewParent, childrenIds: newParentChildrenIds };
+  nodes[nodeId] = { ...node, parentId: newParentId };
+
+  return { rootId: graph.rootId, nodes };
+}
+
+/**
+ * Produces a detached clone of the subtree rooted at `nodeId`, with
+ * brand-new ids throughout (and internal parent/child references
+ * remapped to the new ids). The clone is NOT inserted into `graph` —
+ * pair this with `insertNode` for the "insert library asset by value"
+ * pattern described for SvgAsset in the architecture doc section 11.3.
+ * Returns the new root node plus a flat map of every cloned node.
+ */
+export function cloneSubtree(
+  graph: SceneGraph,
+  nodeId: string,
+): { rootNode: SceneNode; nodes: Record<string, SceneNode> } {
+  requireNode(graph, nodeId); // validates existence up front; throws if missing
+
+  const clonedNodes: Record<string, SceneNode> = {};
+
+  function cloneRecursive(originalId: string, newParentId: string | null): string {
+    const originalNode = requireNode(graph, originalId);
+    const newId = generateNodeId();
+
+    const childrenIds = originalNode.childrenIds.map((childId) => cloneRecursive(childId, newId));
+
+    clonedNodes[newId] = {
+      ...originalNode,
+      id: newId,
+      parentId: newParentId,
+      childrenIds,
+    };
+    return newId;
+  }
+
+  const newRootId = cloneRecursive(nodeId, null);
+  const rootNode = clonedNodes[newRootId];
+  if (!rootNode) {
+    throw new SceneGraphError("cloneSubtree: internal error — cloned root not found");
+  }
+  return { rootNode, nodes: clonedNodes };
+}
+
+/**
+ * Returns a copy of `node` with an additional translate offset merged
+ * into its `transform` attribute. Used by duplicate/paste so the new
+ * copy is visibly offset from the original rather than exactly
+ * overlapping it — deliberately implemented via `transform` rather
+ * than nudging type-specific position attributes (x/y, cx/cy, x1/y1,
+ * ...) because `transform` works uniformly across every node type,
+ * including groups (where it correctly moves every descendant with
+ * it), without needing per-type logic.
+ */
+export function offsetNode(node: SceneNode, dx: number, dy: number): SceneNode {
+  const existingTransform = node.attributes.transform;
+  const offsetTransform = `translate(${dx}, ${dy})`;
+  const combined = existingTransform ? `${existingTransform} ${offsetTransform}` : offsetTransform;
+  return { ...node, attributes: { ...node.attributes, transform: combined } };
+}

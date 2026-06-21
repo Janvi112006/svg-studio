@@ -1,0 +1,86 @@
+import { ALLOWED_ATTRIBUTES, ALLOWED_TAGS, DANGEROUS_ATTRIBUTE_VALUE_PATTERN } from "./constants";
+import { parseSvgToSceneGraph } from "./parser";
+import { serializeSceneGraphToSvg } from "./serializer";
+import type { SceneGraph } from "./scene-graph";
+
+export interface SanitizeReport {
+  removedTags: string[];
+  removedAttributes: string[];
+}
+
+export interface SanitizeStringResult extends SanitizeReport {
+  svg: string;
+}
+
+export interface SanitizeGraphResult extends SanitizeReport {
+  graph: SceneGraph;
+}
+
+/**
+ * Why this isn't DOMPurify: DOMPurify needs a real DOM, and we're
+ * sanitizing in a Node.js Route Handler where one isn't available
+ * without adding `jsdom` as a dependency purely to satisfy a library
+ * that doesn't otherwise add value here. Since we already have our own
+ * parser (parser.ts), an allow-list filter operating directly on the
+ * resulting scene graph is simpler, has no extra dependency, and can
+ * reason in SVG-specific terms (tag/attribute allow-lists) rather than
+ * generic HTML sanitization rules. DOMPurify remains a dependency for a
+ * legitimate *different* use case: sanitizing pasted SVG client-side in
+ * the browser (Phase 6's code editor), where a real DOM is free.
+ */
+export function sanitizeSvgString(svgString: string): SanitizeStringResult {
+  const graph = parseSvgToSceneGraph(svgString);
+  const { graph: cleanGraph, removedTags, removedAttributes } = sanitizeSceneGraph(graph);
+  return { svg: serializeSceneGraphToSvg(cleanGraph), removedTags, removedAttributes };
+}
+
+export function sanitizeSceneGraph(graph: SceneGraph): SanitizeGraphResult {
+  const removedTags = new Set<string>();
+  const removedAttributes = new Set<string>();
+  const nodes: SceneGraph["nodes"] = {};
+
+  function walk(nodeId: string, newParentId: string | null): string | null {
+    const node = graph.nodes[nodeId];
+    if (!node) return null;
+
+    if (!ALLOWED_TAGS.has(node.type)) {
+      removedTags.add(node.type);
+      return null; // drop this node and its entire subtree
+    }
+
+    const cleanAttributes: Record<string, string> = {};
+    for (const [key, value] of Object.entries(node.attributes)) {
+      const isAllowListed = ALLOWED_ATTRIBUTES.has(key) || key.startsWith("data-");
+      const isEventHandler = /^on/i.test(key);
+      const hasDangerousValue = DANGEROUS_ATTRIBUTE_VALUE_PATTERN.test(value);
+
+      if (!isAllowListed || isEventHandler || hasDangerousValue) {
+        removedAttributes.add(key);
+        continue;
+      }
+      cleanAttributes[key] = value;
+    }
+
+    const childrenIds: string[] = [];
+    for (const childId of node.childrenIds) {
+      const cleanChildId = walk(childId, nodeId);
+      if (cleanChildId) childrenIds.push(cleanChildId);
+    }
+
+    nodes[nodeId] = { ...node, attributes: cleanAttributes, childrenIds, parentId: newParentId };
+    return nodeId;
+  }
+
+  const cleanRootId = walk(graph.rootId, null);
+  if (!cleanRootId) {
+    throw new Error(
+      "sanitizeSceneGraph: the root <svg> element itself was disallowed — refusing to produce an empty document",
+    );
+  }
+
+  return {
+    graph: { rootId: cleanRootId, nodes },
+    removedTags: [...removedTags],
+    removedAttributes: [...removedAttributes],
+  };
+}
